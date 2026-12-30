@@ -38,6 +38,7 @@ from mcp.types import Tool, ToolAnnotations, TextContent
 # Telethon
 try:
     from telethon import TelegramClient
+    from telethon.utils import get_peer_id
     from telethon.tl.types import Message
     from telethon.tl.functions.users import GetFullUserRequest
     from telethon.tl.functions.channels import JoinChannelRequest
@@ -389,7 +390,7 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "channel": {
                         "type": "string",
-                        "description": "Channel or group username.",
+                        "description": "Channel or group username or full title.",
                     },
                     "keyword": {
                         "type": "string",
@@ -425,7 +426,7 @@ async def list_tools() -> list[Tool]:
                     },
                     "dedupe_window_seconds": {
                         "type": "integer",
-                        "description": "Skip sending if the same outgoing text exists in this dialog within this many seconds. Default 600; set 0 to disable.",
+                        "description": "Skip sending if the same outgoing text and reply target exist in this dialog within this many seconds. Default 600; set 0 to disable.",
                         "default": 600,
                     },
                 },
@@ -507,23 +508,41 @@ async def list_tools() -> list[Tool]:
     ]
 
 
+def _integer(value, name: str) -> int:
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        return int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _limit(value, default: int, *, cap: int | None = None, name: str = "limit") -> int:
+    n = default if value is None else _integer(value, name)
+    if cap is not None:
+        return max(1, min(n, cap))
+    if n < 1:
+        raise ValueError(f"{name} must be positive")
+    return n
+
+
 @server.call_tool()
-async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextContent]:
     """Dispatch an MCP tool call to its implementation."""
+    arguments = arguments or {}
     try:
         if name == "list_dialogs":
             result = await list_dialogs_impl(
                 filter_keyword=arguments.get("filter"),
-                limit=arguments.get("limit", 50),
+                limit=arguments.get("limit"),
             )
         elif name == "download_media":
             result = await download_media_impl(
-                arguments["channel"], int(arguments["message_id"]), arguments.get("out_dir")
+                arguments["channel"], arguments["message_id"], arguments.get("out_dir")
             )
         elif name == "read_channel":
             result = await read_channel_impl(
                 channel=arguments["channel"],
-                limit=min(arguments.get("limit", 20), 100),
+                limit=arguments.get("limit"),
                 since=arguments.get("since"),
                 offset_date=arguments.get("offset_date"),
             )
@@ -531,14 +550,14 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             result = await search_channel_impl(
                 channel=arguments["channel"],
                 keyword=arguments["keyword"],
-                limit=arguments.get("limit", 20),
+                limit=arguments.get("limit"),
             )
         elif name == "send_message":
             result = await send_message_impl(
                 channel=arguments["channel"],
                 text=arguments["text"],
                 reply_to=arguments.get("reply_to"),
-                dedupe_window_seconds=int(arguments.get("dedupe_window_seconds", 600)),
+                dedupe_window_seconds=arguments.get("dedupe_window_seconds"),
             )
         elif name == "join_chat":
             result = await join_chat_impl(
@@ -556,8 +575,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             result = await list_contacts_matching_impl(
                 pattern=arguments["pattern"],
                 match_note=bool(arguments.get("match_note", False)),
-                limit=min(arguments.get("limit", 30), 100),
-                dialog_scan_limit=arguments.get("dialog_scan_limit", 500),
+                limit=arguments.get("limit"),
+                dialog_scan_limit=arguments.get("dialog_scan_limit"),
             )
         else:
             result = {"error": f"Unknown tool: {name}"}
@@ -568,60 +587,51 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         return [TextContent(type="text", text=json.dumps({"error": str(e)}, ensure_ascii=False))]
 
 
-async def list_dialogs_impl(filter_keyword: str | None = None, limit: int = 50) -> dict:
+async def list_dialogs_impl(filter_keyword: str | None = None, limit: int | None = 50) -> dict:
     """List dialogs, optionally filtered by type / unread / keyword."""
-    client = await get_client()
+    limit = _limit(limit, 50)
+    keyword = (filter_keyword or "").strip().lower()
+    tokens = set(re.split(r"[\s_,+-]+", keyword)) - {""}
+    if tokens and tokens <= {"unread", "dm", "channel", "group"}:
+        keyword = ""
+    else:
+        tokens.clear()
+    types = tokens - {"unread"}
 
+    client = await get_client()
     try:
         dialogs = []
-        count = 0
-
         async for dialog in client.iter_dialogs():
-            if count >= limit:
+            if len(dialogs) >= limit:
                 break
 
-            if dialog.is_channel:
-                dtype = "channel"
-            elif dialog.is_group:
+            if dialog.is_group:
                 dtype = "group"
+            elif dialog.is_channel:
+                dtype = "channel"
             else:
                 dtype = "dm"
+            if types and dtype not in types:
+                continue
             username = getattr(dialog.entity, 'username', None)
+            if (keyword and keyword not in (dialog.name or "").lower()
+                    and keyword not in (username or "").lower()):
+                continue
 
-            # Filter: supports combinations like "unread_dm" = unread + direct messages.
-            if filter_keyword:
-                fk = filter_keyword.lower()
-                want_unread = "unread" in fk
-                want_dm = "dm" in fk
-                want_channel = "channel" in fk
-                want_group = "group" in fk
-                has_type_filter = want_dm or want_channel or want_group
-
-                if want_unread and not dialog.unread_count:
-                    continue
-                if has_type_filter:
-                    type_match = (
-                        (want_dm and dtype == "dm") or
-                        (want_channel and dtype == "channel") or
-                        (want_group and dtype == "group")
-                    )
-                    if not type_match:
-                        continue
-                if not want_unread and not has_type_filter:
-                    # Plain name/username substring match.
-                    name_match = fk in dialog.name.lower()
-                    username_match = username and fk in username.lower()
-                    if not name_match and not username_match:
-                        continue
+            unread = dialog.unread_count or 0
+            mentions = getattr(dialog, "unread_mentions_count", None)
+            if mentions is None:
+                mentions = getattr(getattr(dialog, "dialog", None), "unread_mentions_count", 0) or 0
+            if "unread" in tokens and unread <= 0 and mentions <= 0:
+                continue
 
             dialogs.append({
                 "type": dtype,
                 "name": dialog.name,
                 "username": username,
-                "unread_count": dialog.unread_count or 0,
-                "unread_mentions_count": getattr(dialog.dialog, 'unread_mentions_count', 0) or 0,
+                "unread_count": unread,
+                "unread_mentions_count": mentions,
             })
-            count += 1
 
         return {"dialogs": dialogs, "count": len(dialogs)}
 
@@ -678,67 +688,85 @@ def _media_kind(message) -> str | None:
 
 async def download_media_impl(channel: str, message_id: int, out_dir: str | None = None) -> dict:
     """把指定消息的媒体下载到本地，返回可直接 Read 的路径。只读远端，不改任何消息。"""
-    import os
-    from pathlib import Path
-    out = Path(out_dir or os.environ.get("TG_MEDIA_DIR")
-               or (Path.home() / ".cache" / "tg-media"))
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        message_id = _integer(message_id, "message_id")
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    if message_id <= 0:
+        return {"ok": False, "error": "message_id must be positive"}
+
     client = await get_client()
     try:
-        entity = await client.get_entity(channel)
+        try:
+            entity = await _resolve_dialog_entity(client, channel)
+        except Exception as e:
+            return {"ok": False, "error": f"Unable to resolve channel {channel}: {e}"}
         msg = await client.get_messages(entity, ids=message_id)
         if msg is None:
             return {"ok": False, "error": f"message {message_id} not found"}
         if not getattr(msg, "media", None):
             return {"ok": False, "error": f"message {message_id} has no media",
                     "text": (msg.text or "")[:500]}
+        out = Path(out_dir or os.getenv("TG_MEDIA_DIR") or "~/.cache/tg-media").expanduser()
+        out.mkdir(parents=True, exist_ok=True)
         path = await client.download_media(msg, file=str(out))
+        if not path:
+            return {"ok": False, "error": f"message {message_id} media could not be downloaded",
+                    "media": _media_kind(msg), "text": (msg.text or "")[:500]}
         return {
             "ok": True,
             "message_id": message_id,
             "media": _media_kind(msg),
             "path": str(path),
             "caption": (msg.text or "")[:500],
-            "date": msg.date.isoformat(),
+            "date": msg.date.isoformat() if getattr(msg, "date", None) else None,
         }
     finally:
         await client.disconnect()
 
 
+def _iso_date(value: str | None, name: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{name} must be an ISO timestamp") from e
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 async def read_channel_impl(
     channel: str,
-    limit: int = 20,
+    limit: int | None = 20,
     since: str | None = None,
     offset_date: str | None = None,
 ) -> dict:
     """Read messages from a channel/group, with optional since/offset_date paging."""
+    limit = _limit(limit, 20, cap=100)
+    try:
+        since_dt = _iso_date(since, "since")
+        offset_dt = _iso_date(offset_date, "offset_date")
+    except ValueError as e:
+        return {"error": str(e)}
+
     client = await get_client()
 
     try:
         # Resolve the channel/group entity.
         try:
-            entity = await client.get_entity(channel)
+            entity = await _resolve_dialog_entity(client, channel)
             title = getattr(entity, 'title', channel)
         except Exception as e:
             return {"error": f"Unable to resolve channel {channel}: {e}"}
 
-        # Parse time-window parameters.
         iter_kwargs: dict = {"limit": limit}
-        since_dt = None
-
-        if offset_date:
-            dt = datetime.fromisoformat(offset_date)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            iter_kwargs["offset_date"] = dt
-
-        if since:
-            since_dt = datetime.fromisoformat(since)
-            if since_dt.tzinfo is None:
-                since_dt = since_dt.replace(tzinfo=timezone.utc)
-            # Under `since` mode, loosen the fetch cap and rely on time cutoff.
-            if not offset_date:
-                iter_kwargs["limit"] = min(limit * 5, 500)
+        if offset_dt:
+            iter_kwargs["offset_date"] = offset_dt
+        elif since_dt:
+            # Loosen the fetch cap and rely on the time cutoff.
+            iter_kwargs["limit"] = min(limit * 5, 500)
 
         # Iterate and collect messages.
         messages = []
@@ -781,12 +809,13 @@ async def read_channel_impl(
         await client.disconnect()
 
 
-async def search_channel_impl(channel: str, keyword: str, limit: int = 20) -> dict:
+async def search_channel_impl(channel: str, keyword: str, limit: int | None = 20) -> dict:
     """Keyword-search messages inside a single channel/group."""
+    limit = _limit(limit, 20)
     client = await get_client()
 
     try:
-        entity = await client.get_entity(channel)
+        entity = await _resolve_dialog_entity(client, channel)
         title = getattr(entity, 'title', channel)
 
         messages = []
@@ -810,25 +839,54 @@ async def search_channel_impl(channel: str, keyword: str, limit: int = 20) -> di
         await client.disconnect()
 
 
-async def _resolve_dialog_entity(client, channel: str):
-    """Resolve username/id/link first; fall back to exact dialog title."""
+async def _resolve_dialog_entity(client, channel: str | int):
+    """Resolve IDs, phone numbers and textual dialog identifiers separately."""
+    raw = channel.strip() if isinstance(channel, str) else channel
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        numeric_id = raw
+    elif isinstance(raw, str) and re.fullmatch(r"-?\d+", raw):
+        numeric_id = int(raw)
+    else:
+        numeric_id = None
+
+    if numeric_id is not None:
+        try:
+            return await client.get_entity(numeric_id)
+        except (ValueError, KeyError, TypeError):
+            # Retrying as text can turn a marked ID into a phone lookup.
+            matches = []
+            async for dialog in client.iter_dialogs():
+                if dialog.id == numeric_id:
+                    return dialog.entity
+                if numeric_id > 0 and getattr(dialog.entity, "id", None) == numeric_id:
+                    matches.append(dialog.entity)
+            if len(matches) == 1:
+                return matches[0]
+            raise
+
+    if not isinstance(raw, str) or not raw or raw.startswith("+"):
+        return await client.get_entity(raw)
     try:
-        return await client.get_entity(channel)
-    except Exception as first_error:
-        wanted = str(channel).strip().lstrip('@').casefold()
+        return await client.get_entity(raw)
+    except (ValueError, KeyError, TypeError):
+        wanted = raw.casefold()
+        handle = wanted.lstrip("@")
         async for dialog in client.iter_dialogs():
-            username = (getattr(dialog.entity, 'username', None) or '').casefold()
-            title = (dialog.name or '').strip().casefold()
-            if wanted and wanted in {username, title}:
-                return dialog.entity
-        raise first_error
+            entity = dialog.entity
+            username = (getattr(entity, "username", None) or "").casefold()
+            if username and handle == username:
+                return entity
+            for title in (dialog.name, getattr(entity, "title", None)):
+                if title and wanted == title.strip().casefold():
+                    return entity
+        raise
 
 
 async def send_message_impl(
     channel: str,
     text: str,
     reply_to: int | None = None,
-    dedupe_window_seconds: int = 600,
+    dedupe_window_seconds: int | None = 600,
 ) -> dict:
     """Send exact plain text with a recent exact-text dedupe guard."""
     text = str(text or '')
@@ -836,7 +894,14 @@ async def send_message_impl(
         raise ValueError('text must be non-empty')
     if len(text) > 4096:
         raise ValueError('text exceeds Telegram 4096-character message limit')
-    dedupe_window_seconds = max(0, min(int(dedupe_window_seconds), 86400))
+    if reply_to is not None and (
+        isinstance(reply_to, bool) or not isinstance(reply_to, int) or reply_to <= 0
+    ):
+        raise ValueError("reply_to must be a positive integer")
+    if dedupe_window_seconds is None:
+        dedupe_window_seconds = 600
+    window = _integer(dedupe_window_seconds, "dedupe_window_seconds")
+    dedupe_window_seconds = max(0, min(window, 86400))
     client = await get_client()
     try:
         entity = await _resolve_dialog_entity(client, channel)
@@ -847,7 +912,23 @@ async def send_message_impl(
             async for msg in client.iter_messages(entity, limit=50):
                 if msg.date and msg.date.timestamp() < cutoff:
                     break
-                if getattr(msg, 'out', False) and (msg.raw_text or '') == text:
+                if not getattr(msg, 'out', False) or (msg.raw_text or '') != text:
+                    continue
+                header = getattr(msg, "reply_to", None)
+                if header is not None and reply_to is None:
+                    continue
+                peer = getattr(header, "reply_to_peer_id", None)
+                if peer is not None:
+                    try:
+                        if get_peer_id(peer) != get_peer_id(entity):
+                            continue
+                    except TypeError:
+                        # An unknown peer cannot confirm a local reply.
+                        continue
+                target = getattr(msg, "reply_to_msg_id", None)
+                if target is None:
+                    target = getattr(header, "reply_to_msg_id", None)
+                if target == reply_to:
                     return {
                         'success': True, 'deduped': True, 'channel': name,
                         'message_id': msg.id,
@@ -915,7 +996,7 @@ async def mark_read_impl(channel: str) -> dict:
 
     try:
         try:
-            entity = await client.get_entity(channel)
+            entity = await _resolve_dialog_entity(client, channel)
             name = getattr(entity, 'title', None) or getattr(entity, 'first_name', channel)
         except Exception as e:
             return {"error": f"Unable to resolve dialog {channel}: {e}"}
@@ -965,12 +1046,21 @@ async def _build_contact_dict(client, entity) -> dict:
     }
 
 
-async def get_contact_impl(username: str) -> dict:
+async def get_contact_impl(username: str | int) -> dict:
     """Return contact-level details (first/last name, phone, bio, note, etc.) for one user."""
+    if isinstance(username, int) and not isinstance(username, bool):
+        raw = username
+    else:
+        raw = str(username).strip().lstrip("@").strip()
+        if not raw:
+            return {"error": "username must be non-empty"}
+
     client = await get_client()
     try:
         try:
-            entity = await client.get_entity(username)
+            if isinstance(raw, str) and re.fullmatch(r"-?\d+", raw):
+                raw = int(raw)
+            entity = await client.get_entity(raw)
         except Exception as e:
             return {"error": f"Unable to resolve user {username}: {e}"}
 
@@ -986,10 +1076,12 @@ async def get_contact_impl(username: str) -> dict:
 async def list_contacts_matching_impl(
     pattern: str,
     match_note: bool = False,
-    limit: int = 30,
-    dialog_scan_limit: int = 500,
+    limit: int | None = 30,
+    dialog_scan_limit: int | None = 500,
 ) -> dict:
     """Scan DM dialogs and return full contact details for users whose first_name / last_name (and optionally note) contains `pattern`."""
+    limit = _limit(limit, 30, cap=100)
+    dialog_scan_limit = _limit(dialog_scan_limit, 500, name="dialog_scan_limit")
     pattern = (pattern or "").strip()
     if not pattern:
         raise ValueError("pattern must be a non-empty string")
